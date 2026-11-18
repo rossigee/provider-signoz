@@ -209,7 +209,7 @@ func (c *external) Observe(ctx context.Context, mg resource.Managed) (managed.Ex
 	}
 
 	// Check if the alert is up to date
-	upToDate := isAlertUpToDate(cr.Spec.ForProvider, alert)
+	upToDate := isAlertUpToDate(cr, alert)
 
 	return managed.ExternalObservation{
 		ResourceExists:   true,
@@ -276,62 +276,45 @@ func (c *external) Update(ctx context.Context, mg resource.Managed) (managed.Ext
 
 // buildRuleData builds the API payload shared by Create and Update.
 //
-// evaluation/schemaVersion/notificationSettings are only populated for
-// alerts using a v5 multi-level threshold condition. Confirmed live by
-// isolating each field independently against POST /api/v1/rules with the
-// v5 QueryEnvelope shape:
+// The v2 rules API accepts a closed field set and rejects anything else with
+// 400 "unknown field ... in alert rule", so this returns clients.RulePayload
+// rather than the read model: window and frequency go in evaluation.spec,
+// and notification channels go in condition.thresholds[].spec[].channels.
+// There is no top-level severity field on the wire; SigNoz reads the
+// "severity" label instead.
 //
-//	no evaluation block                              -> accepted
-//	evaluation + schemaVersion + notificationSettings -> 400 "alert rule is not valid"
-//	evaluation alone                                 -> accepted
-//
-// So the block as a whole is not what the API rejects - schemaVersion or
-// notificationSettings is. Note this inverts the guidance that used to sit
-// on clients.RuleEvaluation, which claimed evaluation was required on
-// POST/PUT. It is optional; the full three-field set is what the API
-// refuses. That inverted comment is the reason the 20 PromQL alerts in
-// flux-crossplane-signoz were assumed broken for a while - the manifests
-// were fine and the provider payload was fine, but v0.6.4 was running in
-// the cluster against v0.6.7 manifests.
-//
-// RuleType is left hardcoded to "threshold_rule" for every alert regardless
-// of actual kind - confirmed live: the API tolerates the mismatch (it
-// reclassifies to promql_rule on response), so it is out of scope here.
-// Changing it would need to discriminate promql_rule/threshold_rule/
-// anomaly_rule from the condition shape, which only the flat-condition and
-// Thresholds cases exercise so far.
-func buildRuleData(cr *v1beta1.Alert) *clients.RuleData {
-	ruleData := &clients.RuleData{
-		AlertName:         cr.Spec.ForProvider.AlertName,
-		AlertType:         convertAlertType(cr.Spec.ForProvider.AlertType),
-		RuleType:          "threshold_rule",
-		EvalWindow:        cr.Spec.ForProvider.EvalWindow,
-		Frequency:         cr.Spec.ForProvider.Frequency,
-		Condition:         convertCondition(cr.Spec.ForProvider.Condition),
-		Labels:            cr.Spec.ForProvider.Labels,
-		Annotations:       cr.Spec.ForProvider.Annotations,
-		PreferredChannels: cr.Status.AtProvider.ResolvedChannelIDs,
-		Disabled:          cr.Spec.ForProvider.Disabled,
-		Severity:          cr.Spec.ForProvider.Severity,
-		Version:           "v5",
+// Evaluation, SchemaVersion and NotificationSettings are always populated.
+// The v1 API rejected the three together, which is why they used to be
+// conditional on Thresholds; the v2 API accepts them for every rule and
+// returns all three on GET, so omitting them would be reported as drift.
+func buildRuleData(cr *v1beta1.Alert) *clients.RulePayload {
+	channels := cr.Status.AtProvider.ResolvedChannelIDs
+	if len(channels) == 0 {
+		channels = cr.Spec.ForProvider.PreferredChannels
 	}
 
-	if len(cr.Spec.ForProvider.Condition.Thresholds) > 0 {
-		ruleData.Evaluation = &clients.RuleEvaluation{
+	return &clients.RulePayload{
+		AlertName:   cr.Spec.ForProvider.AlertName,
+		AlertType:   convertAlertType(cr.Spec.ForProvider.AlertType),
+		RuleType:    "threshold_rule",
+		Condition:   convertCondition(cr.Spec.ForProvider.Condition, cr.Spec.ForProvider.Severity, channels),
+		Labels:      cr.Spec.ForProvider.Labels,
+		Annotations: cr.Spec.ForProvider.Annotations,
+		Disabled:    cr.Spec.ForProvider.Disabled,
+		Version:     "v5",
+		Evaluation: &clients.RuleEvaluation{
 			Kind: "rolling",
 			Spec: clients.RuleEvaluationSpec{
 				EvalWindow: cr.Spec.ForProvider.EvalWindow,
 				Frequency:  cr.Spec.ForProvider.Frequency,
 			},
-		}
-		ruleData.SchemaVersion = "v2alpha1"
-		ruleData.NotificationSettings = &clients.RuleNotificationSettings{
+		},
+		SchemaVersion: "v2alpha1",
+		NotificationSettings: &clients.RuleNotificationSettings{
 			Renotify:  clients.RuleRenotify{Enabled: false, Interval: "30m"},
 			UsePolicy: false,
-		}
+		},
 	}
-
-	return ruleData
 }
 
 func (c *external) Delete(ctx context.Context, mg resource.Managed) (managed.ExternalDelete, error) {
@@ -362,7 +345,9 @@ func (c *external) Disconnect(ctx context.Context) error {
 
 // Helper functions
 
-func isAlertUpToDate(spec v1beta1.AlertParameters, alert *clients.RuleData) bool {
+func isAlertUpToDate(cr *v1beta1.Alert, alert *clients.RuleData) bool {
+	spec := cr.Spec.ForProvider
+
 	if spec.AlertName != alert.AlertName {
 		return false
 	}
@@ -371,12 +356,17 @@ func isAlertUpToDate(spec v1beta1.AlertParameters, alert *clients.RuleData) bool
 		return false
 	}
 
-	if spec.EvalWindow != alert.EvalWindow {
-		return false
-	}
-
-	if spec.Frequency != alert.Frequency {
-		return false
+	// Window and frequency are only observable through evaluation.spec on the
+	// v2 API; the top-level fields are gone. Compare only when the API
+	// returned the block, so a rule that predates it cannot cause a permanent
+	// Update loop.
+	if alert.Evaluation != nil {
+		if spec.EvalWindow != "" && spec.EvalWindow != alert.Evaluation.Spec.EvalWindow {
+			return false
+		}
+		if spec.Frequency != "" && spec.Frequency != alert.Evaluation.Spec.Frequency {
+			return false
+		}
 	}
 
 	if spec.Disabled != alert.Disabled {
@@ -397,7 +387,11 @@ func isAlertUpToDate(spec v1beta1.AlertParameters, alert *clients.RuleData) bool
 	// what catches a builder_query schema mismatch (e.g. provider vs SigNoz
 	// v5) - if we always claimed "up to date" the user would never see
 	// drift in the form of repeated PUT attempts.
-	desiredCondition := convertCondition(spec.Condition)
+	channels := cr.Status.AtProvider.ResolvedChannelIDs
+	if len(channels) == 0 {
+		channels = spec.PreferredChannels
+	}
+	desiredCondition := convertCondition(spec.Condition, spec.Severity, channels)
 	return conditionEqual(desiredCondition, alert.Condition)
 }
 
@@ -581,41 +575,68 @@ func convertAlertType(alertType string) string {
 	return alertType
 }
 
-func convertCondition(condition v1beta1.RuleCondition) map[string]interface{} {
+// convertCondition renders the condition for the v2 rules API.
+//
+// Every rule is expressed through condition.thresholds: the v2 API has no
+// flat form and rejects a condition carrying top-level op/target/matchType
+// with 400 `unknown field "op" in alert rule`. A CR that uses the older flat
+// fields is therefore lifted into a single-level thresholds block, using the
+// same synthesis SigNoz itself applies - level name from the CR's severity,
+// channels from the resolved notification channels - which is exactly the
+// shape the API stored for the pre-existing flat rules in the fleet.
+func convertCondition(condition v1beta1.RuleCondition, severity string, channels []string) map[string]interface{} {
 	result := map[string]interface{}{
 		"compositeQuery":    convertCompositeQuery(condition.CompositeQuery),
 		"selectedQueryName": "A",
-	}
-
-	// Multi-level thresholds replace the flat op/target/matchType entirely
-	// on the wire - a rule created with thresholds has no top-level
-	// op/target/matchType keys at all (confirmed against a live v5 rule).
-	if len(condition.Thresholds) > 0 {
-		result["thresholds"] = convertThresholds(condition.Thresholds)
-		return result
-	}
-
-	result["op"] = "1"
-	result["target"] = 0
-	result["matchType"] = "1"
-
-	if condition.CompareOp != "" {
-		result["op"] = condition.CompareOp
-	}
-	if condition.Target != nil {
-		result["target"] = *condition.Target
-	}
-	if condition.MatchType != nil {
-		result["matchType"] = fmt.Sprintf("%d", *condition.MatchType)
+		"thresholds":        convertThresholds(conditionThresholds(condition, severity, channels)),
 	}
 
 	return result
 }
 
+// conditionThresholds returns the CR's explicit thresholds, or a single-level
+// equivalent built from the flat compareOp/target/matchType fields.
+func conditionThresholds(condition v1beta1.RuleCondition, severity string, channels []string) []v1beta1.Threshold {
+	if len(condition.Thresholds) > 0 {
+		return condition.Thresholds
+	}
+
+	name := severity
+	if name == "" {
+		name = "critical"
+	}
+
+	target := float64(0)
+	if condition.Target != nil {
+		target = *condition.Target
+	}
+
+	// SigNoz's v5 threshold operators are the symbolic form. The v1 flat
+	// condition used "1" as its default, which is not a v5 operator; ">"
+	// matches what the API stored for the fleet's flat rules.
+	op := condition.CompareOp
+	if op == "" {
+		op = ">"
+	}
+
+	matchType := "1"
+	if condition.MatchType != nil {
+		matchType = fmt.Sprintf("%d", *condition.MatchType)
+	}
+
+	return []v1beta1.Threshold{{
+		Name:      name,
+		Target:    target,
+		MatchType: matchType,
+		Op:        op,
+		Channels:  channels,
+	}}
+}
+
 // convertThresholds converts the CRD's Thresholds slice into SigNoz's v5
 // condition.thresholds block (kind "basic", spec as an array of per-level
 // objects), matching the shape confirmed against a live rule fetched via
-// GET /api/v1/rules/{id}.
+// GET /api/v2/rules/{id}.
 func convertThresholds(thresholds []v1beta1.Threshold) map[string]interface{} {
 	specs := make([]interface{}, len(thresholds))
 	for i, t := range thresholds {
@@ -648,30 +669,31 @@ func convertThresholds(thresholds []v1beta1.Threshold) map[string]interface{} {
 }
 
 func convertCompositeQuery(query v1beta1.CompositeQuery) map[string]interface{} {
-	// Normalise QueryType. The user may supply either the numeric legacy
-	// Normalize various input formats to the canonical form (PromQL/ClickHouse/Builder).
-	// Support legacy numeric ("1"/"2"/"3") and lowercase formats for backwards compatibility.
+	// Normalise QueryType to the exact spelling the v2 API stores and returns.
+	// It is lowercase on the wire ("promql", "clickhouse_sql", "builder"),
+	// while this provider used to emit Go-style names ("PromQL", "Builder").
+	// The API accepts both, but the drift comparator compares strings, so a
+	// capitalised value reported every rule as out of date and PUT on every
+	// reconcile.
 	queryType := query.QueryType
 	if queryType != "" {
 		lower := strings.ToLower(queryType)
 		switch lower {
 		case "1", "promql":
-			queryType = "PromQL"
+			queryType = "promql"
 		case "2", "clickhouse_sql":
-			queryType = "ClickHouse"
+			queryType = "clickhouse_sql"
 		case "3", "builder":
-			queryType = "Builder"
+			queryType = "builder"
 		}
 	}
 	if queryType == "" {
 		if len(query.PromQL) > 0 {
-			queryType = "PromQL"
+			queryType = "promql"
 		} else if len(query.ClickHouse) > 0 {
-			queryType = "ClickHouse"
-		} else if query.Builder != nil {
-			queryType = "Builder"
+			queryType = "clickhouse_sql"
 		} else {
-			queryType = "Builder"
+			queryType = "builder"
 		}
 	}
 
@@ -686,7 +708,7 @@ func convertCompositeQuery(query v1beta1.CompositeQuery) map[string]interface{} 
 		"unit":      query.Unit,
 	}
 
-	// The rules API (POST/PUT /api/v1/rules) expects the v5 QueryEnvelope
+	// The rules API (POST/PUT /api/v2/rules) expects the v5 QueryEnvelope
 	// schema: compositeQuery.queries is an array of {type, spec} envelopes,
 	// NOT the legacy query-range v3 builderQueries/promQueries maps.
 	// SigNoz v0.137.1's ruletypes.AlertCompositeQuery.Queries is
@@ -706,7 +728,9 @@ func convertCompositeQuery(query v1beta1.CompositeQuery) map[string]interface{} 
 					"query":    pq.Query,
 					"legend":   pq.Legend,
 					"disabled": pq.Disabled,
-					"stats":    nil,
+					// The API returns this as a JSON bool, never null, so
+					// emitting nil made every promql rule compare as drift.
+					"stats": false,
 				},
 			})
 		}
@@ -766,7 +790,7 @@ func convertQueryBuilder(builder v1beta1.QueryBuilder) map[string]interface{} {
 
 	// "source" is required on the wire for metrics ("meter"); logs/traces
 	// queries carry no source (confirmed against a live logs-signal rule
-	// fetched via GET /api/v1/rules/{id}, which has source: "").
+	// fetched via GET /api/v2/rules/{id}, which has source: "").
 	source := ""
 	if signal == "metrics" {
 		source = "meter"

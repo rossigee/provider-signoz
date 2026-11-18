@@ -232,21 +232,23 @@ func TestClient_CreateRule(t *testing.T) {
 			t.Errorf("Expected POST method, got %s", r.Method)
 		}
 
-		if r.URL.Path != "/api/v1/rules" {
-			t.Errorf("Expected path /api/v1/rules, got %s", r.URL.Path)
+		if r.URL.Path != "/api/v2/rules" {
+			t.Errorf("Expected path /api/v2/rules, got %s", r.URL.Path)
 		}
 
 		response := RuleResponse{
 			Status: "success",
 			Data: &RuleData{
-				ID:         "rule-123",
-				AlertName:  "Test Alert",
-				AlertType:  "METRIC_BASED_ALERT",
-				EvalWindow: "5m",
-				Frequency:  "1m",
-				Disabled:   false,
-				CreatedAt:  "2023-01-01T00:00:00Z",
-				UpdatedAt:  "2023-01-01T00:00:00Z",
+				ID:        "rule-123",
+				AlertName: "Test Alert",
+				AlertType: "METRIC_BASED_ALERT",
+				Evaluation: &RuleEvaluation{
+					Kind: "rolling",
+					Spec: RuleEvaluationSpec{EvalWindow: "5m", Frequency: "1m"},
+				},
+				Disabled:  false,
+				CreatedAt: "2023-01-01T00:00:00Z",
+				UpdatedAt: "2023-01-01T00:00:00Z",
 			},
 		}
 
@@ -262,13 +264,11 @@ func TestClient_CreateRule(t *testing.T) {
 
 	client := NewClient(cfg)
 
-	rule := &RuleData{
-		AlertName:  "Test Alert",
-		AlertType:  "METRIC_BASED_ALERT",
-		EvalWindow: "5m",
-		Frequency:  "1m",
-		Condition:  map[string]interface{}{"test": "condition"},
-		Disabled:   false,
+	rule := &RulePayload{
+		AlertName: "Test Alert",
+		AlertType: "METRIC_BASED_ALERT",
+		Condition: map[string]interface{}{"test": "condition"},
+		Disabled:  false,
 	}
 
 	result, err := client.CreateRule(context.Background(), rule)
@@ -285,18 +285,48 @@ func TestClient_CreateRule(t *testing.T) {
 	}
 }
 
-// TestClient_CreateRule_RequiresEvaluationBlock reproduces a bug found live
-// against http-auth-failures: the rules API (POST/PUT /api/v1/rules)
-// rejects any request lacking the nested evaluation/schemaVersion/
-// notificationSettings fields with 400 "alert rule is not valid" - even
-// though the top-level evalWindow/frequency fields are also accepted.
-// Confirmed by round-tripping a live GET response through PUT: it failed
-// with only evalWindow/frequency present, and succeeded once evaluation,
-// schemaVersion, and notificationSettings were all three added back
-// (individually omitting any one of the three still failed). This test
-// asserts the client actually serializes all three onto the wire, not
-// just that RuleData has the fields.
-func TestClient_CreateRule_RequiresEvaluationBlock(t *testing.T) {
+// TestClient_RulePayload_OmitsRejectedFields locks in the v2 write contract.
+// POST/PUT /api/v2/rules rejects any key outside its allowlist with 400
+// `unknown field "x" in alert rule`. The fields the v1 API accepted -
+// evalWindow, frequency, preferredChannels, severity - are all gone, and a
+// payload that still carried them would fail every reconcile.
+func TestClient_RulePayload_OmitsRejectedFields(t *testing.T) {
+	body, err := json.Marshal(&RulePayload{
+		AlertName:  "Test Alert",
+		AlertType:  "METRIC_BASED_ALERT",
+		RuleType:   "threshold_rule",
+		Condition:  map[string]interface{}{"test": "condition"},
+		Disabled:   false,
+		Version:    "v5",
+		Evaluation: &RuleEvaluation{Kind: "rolling", Spec: RuleEvaluationSpec{EvalWindow: "5m", Frequency: "1m"}},
+	})
+	if err != nil {
+		t.Fatalf("failed to marshal payload: %v", err)
+	}
+
+	var fields map[string]interface{}
+	if err := json.Unmarshal(body, &fields); err != nil {
+		t.Fatalf("failed to unmarshal payload: %v", err)
+	}
+
+	for _, rejected := range []string{"evalWindow", "frequency", "preferredChannels", "severity", "id"} {
+		if _, present := fields[rejected]; present {
+			t.Errorf("payload must not carry %q: POST/PUT /api/v2/rules rejects it as an unknown field", rejected)
+		}
+	}
+
+	if _, present := fields["evaluation"]; !present {
+		t.Error("payload must carry evaluation: it is the only place the window and frequency are accepted")
+	}
+}
+
+// TestClient_CreateRule_SerialisesEvaluationBlock guards the wire shape of the
+// window/frequency block. On the v2 API evaluation is the only accepted
+// carrier for them - the top-level evalWindow/frequency fields are rejected
+// outright - so this asserts the client actually serialises evaluation,
+// schemaVersion and notificationSettings, not merely that the struct has the
+// fields.
+func TestClient_CreateRule_SerialisesEvaluationBlock(t *testing.T) {
 	var captured map[string]interface{}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -318,12 +348,10 @@ func TestClient_CreateRule_RequiresEvaluationBlock(t *testing.T) {
 
 	client := NewClient(Config{BaseURL: server.URL, APIKey: "test-key"})
 
-	rule := &RuleData{
-		AlertName:  "Test Alert",
-		AlertType:  "LOG_BASED_ALERT",
-		EvalWindow: "5m",
-		Frequency:  "1m",
-		Condition:  map[string]interface{}{"test": "condition"},
+	rule := &RulePayload{
+		AlertName: "Test Alert",
+		AlertType: "LOG_BASED_ALERT",
+		Condition: map[string]interface{}{"test": "condition"},
 		Evaluation: &RuleEvaluation{
 			Kind: "rolling",
 			Spec: RuleEvaluationSpec{EvalWindow: "5m", Frequency: "1m"},
@@ -357,6 +385,145 @@ func TestClient_CreateRule_RequiresEvaluationBlock(t *testing.T) {
 
 	if _, ok := captured["notificationSettings"].(map[string]interface{}); !ok {
 		t.Errorf("expected notificationSettings object on the wire, got %v", captured["notificationSettings"])
+	}
+}
+
+func TestClient_GetRule(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("Expected GET method, got %s", r.Method)
+		}
+		if r.URL.Path != "/api/v2/rules/rule-123" {
+			t.Errorf("Expected path /api/v2/rules/rule-123, got %s", r.URL.Path)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(RuleResponse{
+			Status: "success",
+			Data: &RuleData{
+				ID:        "rule-123",
+				AlertName: "Test Alert",
+				AlertType: "LOGS_BASED_ALERT",
+				Evaluation: &RuleEvaluation{
+					Kind: "rolling",
+					Spec: RuleEvaluationSpec{EvalWindow: "5m", Frequency: "1m"},
+				},
+			},
+		})
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{BaseURL: server.URL, APIKey: "test-key"})
+
+	rule, err := client.GetRule(context.Background(), "rule-123")
+	if err != nil {
+		t.Fatalf("GetRule failed: %v", err)
+	}
+	if rule == nil || rule.ID != "rule-123" {
+		t.Fatalf("expected rule-123, got %v", rule)
+	}
+	if rule.Evaluation == nil || rule.Evaluation.Spec.EvalWindow != "5m" {
+		t.Errorf("expected the evaluation block to be decoded, got %v", rule.Evaluation)
+	}
+}
+
+// TestClient_UpdateRule_HandlesNoContent covers the v2 update response: 204
+// with an empty body. The v1 API returned {status, data:"rule successfully
+// edited"}; decoding the v2 response as that shape fails on the empty body,
+// so the client must not try.
+func TestClient_UpdateRule_HandlesNoContent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			t.Errorf("Expected PUT method, got %s", r.Method)
+		}
+		if r.URL.Path != "/api/v2/rules/rule-123" {
+			t.Errorf("Expected path /api/v2/rules/rule-123, got %s", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{BaseURL: server.URL, APIKey: "test-key"})
+
+	if _, err := client.UpdateRule(context.Background(), "rule-123", &RulePayload{
+		AlertName: "Test Alert",
+		AlertType: "METRIC_BASED_ALERT",
+		Condition: map[string]interface{}{"test": "condition"},
+	}); err != nil {
+		t.Fatalf("UpdateRule failed on a 204 response: %v", err)
+	}
+}
+
+func TestClient_DeleteRule(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			t.Errorf("Expected DELETE method, got %s", r.Method)
+		}
+		if r.URL.Path != "/api/v2/rules/rule-123" {
+			t.Errorf("Expected path /api/v2/rules/rule-123, got %s", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{BaseURL: server.URL, APIKey: "test-key"})
+
+	if err := client.DeleteRule(context.Background(), "rule-123"); err != nil {
+		t.Fatalf("DeleteRule failed: %v", err)
+	}
+}
+
+// TestClient_ListRules_Paginates covers the v3 list shape: the rules array is
+// nested under data.rules, the response is paginated (20 by default, data.total
+// carries the full count), and the page size may be smaller than requested.
+// A client that assumed data was the array, or that stopped after one page,
+// would see a fraction of the fleet.
+func TestClient_ListRules_Paginates(t *testing.T) {
+	var offsets []string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v3/rules" {
+			t.Errorf("Expected path /api/v3/rules, got %s", r.URL.Path)
+		}
+		offset := r.URL.Query().Get("offset")
+		offsets = append(offsets, offset)
+
+		type page struct {
+			Status string `json:"status"`
+			Data   struct {
+				Rules []*RuleData `json:"rules"`
+				Total int         `json:"total"`
+			} `json:"data"`
+		}
+		var resp page
+		resp.Status = "success"
+		resp.Data.Total = 3
+
+		// Deliberately return two rows per page regardless of the requested
+		// limit, to prove the client advances by rows received.
+		switch offset {
+		case "0":
+			resp.Data.Rules = []*RuleData{{ID: "r1"}, {ID: "r2"}}
+		case "2":
+			resp.Data.Rules = []*RuleData{{ID: "r3"}}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{BaseURL: server.URL, APIKey: "test-key"})
+
+	rules, err := client.ListRules(context.Background())
+	if err != nil {
+		t.Fatalf("ListRules failed: %v", err)
+	}
+	if len(rules) != 3 {
+		t.Fatalf("expected 3 rules across 2 pages, got %d", len(rules))
+	}
+	if len(offsets) != 2 || offsets[0] != "0" || offsets[1] != "2" {
+		t.Errorf("expected offsets [0 2], got %v", offsets)
 	}
 }
 
