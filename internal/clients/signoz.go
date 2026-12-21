@@ -417,7 +417,11 @@ func (c *Client) probeRequest(ctx context.Context, method, path string) (*http.R
 // the channels endpoint and returns nil on a 2xx response, a typed error
 // otherwise. The result is fed back to the breaker.
 func (c *Client) ProbeCredentials(ctx context.Context) error {
-	resp, err := c.probeRequest(ctx, http.MethodGet, "/api/v1/channels?limit=1")
+	// SigNoz 0.146.0 retired /api/v1/channels; the replacement is
+	// /api/v2/notification_channels (the old endpoint returns 404 with a
+	// "use /api/v2/notification_channels" suggestion). Only the status is
+	// inspected here, so the v2 response shape needs no further handling.
+	resp, err := c.probeRequest(ctx, http.MethodGet, "/api/v2/notification_channels?limit=1")
 	if err != nil {
 		return err
 	}
