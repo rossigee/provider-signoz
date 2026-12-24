@@ -804,88 +804,46 @@ func SlugifyDashboardName(title string) string {
 var whitespaceRun = regexp.MustCompile(`\s+`)
 
 // Alert/Rule API methods
-//
-// SigNoz 0.146.0 moved the rules API. /api/v1/rules now answers with the SPA
-// index HTML at HTTP 200, so every rule call failed at unmarshal time
-// ("failed to unmarshal response: <!doctype html>") and no Alert CR could
-// reconcile. The replacements, confirmed against a live 0.146.0:
-//
-//	POST   /api/v2/rules        201 {status, data}
-//	GET    /api/v2/rules/{id}   200 {status, data}
-//	PUT    /api/v2/rules/{id}   204, empty body
-//	DELETE /api/v2/rules/{id}   204, empty body
-//	GET    /api/v3/rules        200 {status, data: {rules, total, ...}}
-//
-// Two behavioural changes come with the move, and both are load-bearing:
-//
-//  1. The write body is a closed set. The API rejects any other key with 400
-//     "unknown field \"x\" in alert rule" and lists the accepted ones. The
-//     top-level evalWindow, frequency, preferredChannels and severity fields
-//     the v1 API accepted are gone; window/frequency live in
-//     evaluation.spec and notification channels live in
-//     condition.thresholds.spec[].channels.
-//  2. There is no flat condition any more. A condition carrying top-level
-//     op/target/matchType is rejected ("unknown field \"op\""), so every rule
-//     is expressed through condition.thresholds, even single-level ones.
-const (
-	rulesItemPath = "/api/v2/rules"
-	rulesListPath = "/api/v3/rules"
-	// rulesListPageSize is the page size ListRules requests. /api/v3/rules
-	// defaults to 20 per page and reports the full count in data.total, so a
-	// single unpaginated GET silently returns a fraction of the fleet.
-	rulesListPageSize = 200
-)
 
-// RuleData represents an alert rule as SigNoz returns it. It is the read
-// model only - CreateRule and UpdateRule take a RulePayload, because
-// marshalling this type would put fields on the wire that the v2 API rejects.
+// RuleData represents an alert rule in SigNoz
 type RuleData struct {
-	ID                   string                    `json:"id,omitempty"`
-	AlertName            string                    `json:"alert"`
-	AlertType            string                    `json:"alertType"`
-	Description          string                    `json:"description,omitempty"`
-	RuleType             string                    `json:"ruleType,omitempty"`
+	ID        string `json:"id,omitempty"`
+	AlertName string `json:"alert"`
+	AlertType string `json:"alertType"`
+	RuleType  string `json:"ruleType,omitempty"`
+	// EvalWindow and Frequency are also accepted at top level, but are not
+	// sufficient on their own - see Evaluation.
+	EvalWindow           string                    `json:"evalWindow,omitempty"`
+	Frequency            string                    `json:"frequency,omitempty"`
 	Condition            map[string]interface{}    `json:"condition"`
 	Labels               map[string]string         `json:"labels,omitempty"`
 	Annotations          map[string]string         `json:"annotations,omitempty"`
+	PreferredChannels    []string                  `json:"preferredChannels,omitempty"`
 	Disabled             bool                      `json:"disabled"`
+	Severity             string                    `json:"severity,omitempty"`
 	Version              string                    `json:"version,omitempty"`
-	CreatedAt            string                    `json:"createdAt,omitempty"`
-	UpdatedAt            string                    `json:"updatedAt,omitempty"`
+	CreatedAt            string                    `json:"created_at,omitempty"`
+	UpdatedAt            string                    `json:"updated_at,omitempty"`
 	State                string                    `json:"state,omitempty"`
 	Evaluation           *RuleEvaluation           `json:"evaluation,omitempty"`
 	SchemaVersion        string                    `json:"schemaVersion,omitempty"`
 	NotificationSettings *RuleNotificationSettings `json:"notificationSettings,omitempty"`
 }
 
-// RulePayload is the write model for POST/PUT /api/v2/rules. It carries
-// exactly the fields that endpoint accepts. Anything else is a 400, not a
-// warning: "unknown field \"evalWindow\" in alert rule".
+// RuleEvaluation is an OPTIONAL sibling of RuleData.Condition on the rules
+// API (POST/PUT /api/v2/rules) - confirmed live by isolating it against a
+// real promql_rule payload: omitting the whole block is accepted, and
+// sending evaluation on its own is also accepted. GET responses always
+// include this nested form, which is why it is easy to assume it is
+// required.
 //
-// Window and frequency are carried by Evaluation, and notification channels
-// by Condition.thresholds[].spec[].channels. Severity has no wire field at
-// all - SigNoz derives it from the "severity" label, which the controller
-// sets from the CR.
-type RulePayload struct {
-	AlertName            string                    `json:"alert"`
-	AlertType            string                    `json:"alertType"`
-	Description          string                    `json:"description,omitempty"`
-	RuleType             string                    `json:"ruleType,omitempty"`
-	Condition            map[string]interface{}    `json:"condition"`
-	Labels               map[string]string         `json:"labels,omitempty"`
-	Annotations          map[string]string         `json:"annotations,omitempty"`
-	Disabled             bool                      `json:"disabled"`
-	Version              string                    `json:"version,omitempty"`
-	Evaluation           *RuleEvaluation           `json:"evaluation,omitempty"`
-	SchemaVersion        string                    `json:"schemaVersion,omitempty"`
-	NotificationSettings *RuleNotificationSettings `json:"notificationSettings,omitempty"`
-}
-
-// RuleEvaluation carries the rule's window and frequency on the v2 API. It
-// is a sibling of RuleData.Condition and is the only place those values are
-// accepted (and returned): the top-level evalWindow/frequency fields of the
-// v1 API are rejected as unknown fields by POST/PUT /api/v2/rules, and are
-// absent from GET responses.
+// This comment previously stated the opposite - that a request carrying
+// only the top-level evalWindow/frequency fields was rejected with 400
+// "alert rule is not valid". It is not. The 400 comes from sending the full
+// evaluation + schemaVersion + notificationSettings set together (see
+// buildRuleData in internal/controller/alert for the isolation matrix).
+// An inverted comment here contributed to a misdiagnosis where 20 valid
+// alert manifests were believed to be unfixable.
 type RuleEvaluation struct {
 	Kind string             `json:"kind"`
 	Spec RuleEvaluationSpec `json:"spec"`
@@ -901,9 +859,25 @@ type RuleEvaluationSpec struct {
 }
 
 // RuleNotificationSettings is sent alongside Evaluation and SchemaVersion on
-// Create/Update. Unlike the v1 API, which rejected the three together with
-// 400 "alert rule is not valid", the v2 API accepts and returns the full set;
-// GET responses always include all three, so omitting any of them is drift.
+// Create/Update for multi-level threshold rules.
+//
+// Corrected 2026-10-05: this comment previously claimed the field is
+// required and that omitting any one of the three is rejected. Measured
+// against the live rules API, the behaviour is narrower - the API rejects
+// the full three-field set (evaluation + schemaVersion +
+// notificationSettings) with 400 "alert rule is not valid", and accepts the
+// payload with the block omitted entirely. Which of schemaVersion and
+// notificationSettings is the rejecting field was not isolated
+// individually; buildRuleData avoids the ambiguity by only emitting the set
+// for Thresholds rules, which is the shape the API accepts.
+//
+// This comment previously claimed the opposite - that a request carrying
+// only the top-level evalWindow/frequency fields (no evaluation block) is
+// rejected with 400 "alert rule is not valid". It is not. The 400 comes from
+// sending the full evaluation + schemaVersion + notificationSettings set
+// together (see buildRuleData in internal/controller/alert for the isolation
+// matrix). An inverted comment here contributed to a misdiagnosis where 20
+// valid alert manifests were believed to be unfixable.
 type RuleNotificationSettings struct {
 	Renotify  RuleRenotify `json:"renotify"`
 	UsePolicy bool         `json:"usePolicy"`
@@ -922,20 +896,15 @@ type RuleResponse struct {
 	Data   *RuleData `json:"data"`
 }
 
-// ListRulesResponse wraps the paginated /api/v3/rules response. The rules
-// array is nested under data (data.rules) rather than being data itself, and
-// data.total reports the full count regardless of the page size.
+// ListRulesResponse wraps list rules response
 type ListRulesResponse struct {
-	Status string `json:"status"`
-	Data   struct {
-		Rules []*RuleData `json:"rules"`
-		Total int         `json:"total"`
-	} `json:"data"`
+	Status string      `json:"status"`
+	Data   []*RuleData `json:"data"`
 }
 
 // CreateRule creates a new alert rule
-func (c *Client) CreateRule(ctx context.Context, rule *RulePayload) (*RuleData, error) {
-	resp, err := c.doRequest(ctx, http.MethodPost, rulesItemPath, rule)
+func (c *Client) CreateRule(ctx context.Context, rule *RuleData) (*RuleData, error) {
+	resp, err := c.doRequest(ctx, http.MethodPost, "/api/v2/rules", rule)
 	if err != nil {
 		return nil, err
 	}
@@ -950,7 +919,7 @@ func (c *Client) CreateRule(ctx context.Context, rule *RulePayload) (*RuleData, 
 
 // GetRule retrieves a rule by ID
 func (c *Client) GetRule(ctx context.Context, id string) (*RuleData, error) {
-	resp, err := c.doRequest(ctx, http.MethodGet, fmt.Sprintf("%s/%s", rulesItemPath, id), nil)
+	resp, err := c.doRequest(ctx, http.MethodGet, fmt.Sprintf("/api/v2/rules/%s", id), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -963,17 +932,23 @@ func (c *Client) GetRule(ctx context.Context, id string) (*RuleData, error) {
 	return result.Data, nil
 }
 
-// UpdateRule updates an existing rule.
+// UpdateRule updates an existing rule
 //
-// The v2 API answers a successful update with 204 and no body, so there is
-// nothing to parse - passing nil to parseResponse still closes the body.
-func (c *Client) UpdateRule(ctx context.Context, id string, rule *RulePayload) (*RuleData, error) {
-	resp, err := c.doRequest(ctx, http.MethodPut, fmt.Sprintf("%s/%s", rulesItemPath, id), rule)
+// The SigNoz rules API returns a plain message string in the data field on
+// success ("rule successfully edited"), not the full rule. Unmarshal into a
+// generic payload so the success status is honoured without failing on the
+// string-vs-object type mismatch.
+func (c *Client) UpdateRule(ctx context.Context, id string, rule *RuleData) (*RuleData, error) {
+	resp, err := c.doRequest(ctx, http.MethodPut, fmt.Sprintf("/api/v2/rules/%s", id), rule)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := parseResponse(resp, nil); err != nil {
+	var result struct {
+		Status string `json:"status"`
+		Data   string `json:"data"`
+	}
+	if err := parseResponse(resp, &result); err != nil {
 		return nil, err
 	}
 
@@ -982,44 +957,23 @@ func (c *Client) UpdateRule(ctx context.Context, id string, rule *RulePayload) (
 
 // DeleteRule deletes a rule
 func (c *Client) DeleteRule(ctx context.Context, id string) error {
-	_, err := c.doRequest(ctx, http.MethodDelete, fmt.Sprintf("%s/%s", rulesItemPath, id), nil)
+	_, err := c.doRequest(ctx, http.MethodDelete, fmt.Sprintf("/api/v2/rules/%s", id), nil)
 	return err
 }
 
-// ListRules lists every rule, following /api/v3/rules pagination.
-//
-// The endpoint pages at 20 by default and never returns more than the
-// requested limit, so a single GET would report a partial fleet. Advance the
-// offset by the number of rows actually returned (not by the requested limit,
-// in case the server caps the page smaller) and stop once data.total is
-// reached or a page comes back empty.
+// ListRules lists all rules
 func (c *Client) ListRules(ctx context.Context) ([]*RuleData, error) {
-	var all []*RuleData
-	offset := 0
-	for {
-		resp, err := c.doRequest(ctx, http.MethodGet,
-			fmt.Sprintf("%s?limit=%d&offset=%d", rulesListPath, rulesListPageSize, offset), nil)
-		if err != nil {
-			return nil, err
-		}
-
-		var result ListRulesResponse
-		if err := parseResponse(resp, &result); err != nil {
-			return nil, err
-		}
-
-		if len(result.Data.Rules) == 0 {
-			break
-		}
-		all = append(all, result.Data.Rules...)
-		offset += len(result.Data.Rules)
-
-		if result.Data.Total <= 0 || offset >= result.Data.Total {
-			break
-		}
+	resp, err := c.doRequest(ctx, http.MethodGet, "/api/v2/rules", nil)
+	if err != nil {
+		return nil, err
 	}
 
-	return all, nil
+	var result ListRulesResponse
+	if err := parseResponse(resp, &result); err != nil {
+		return nil, err
+	}
+
+	return result.Data, nil
 }
 
 // NotificationChannel API methods
