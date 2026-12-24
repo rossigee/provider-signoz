@@ -53,8 +53,8 @@ func newTestScheme(t *testing.T) *runtime.Scheme {
 func TestReconcile_SuccessfulProbe(t *testing.T) {
 	probeGotCalled := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/channels" {
-			t.Errorf("Expected path /api/v1/channels, got %s", r.URL.Path)
+		if r.URL.Path != "/api/v2/notification_channels" {
+			t.Errorf("Expected path /api/v2/notification_channels, got %s", r.URL.Path)
 		}
 		if r.Header.Get("SIGNOZ-API-KEY") == "" {
 			t.Error("Expected SIGNOZ-API-KEY header")
