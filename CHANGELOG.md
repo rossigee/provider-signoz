@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.6.22] - 2026-12-25
+
+### Fixed
+- ProviderConfig credentials probe uses `/api/v2/notification_channels` instead of the retired `/api/v1/channels` path (SigNoz 0.146.0 `gate_closed`), stopping reconcile failures and workqueue backlog.
+
 ### Changed
 - Built with Go 1.27.5 (previously 1.27.4) to clear govulncheck stdlib findings.
+- Bumped OpenTelemetry to v1.48.0 and controller-runtime to v0.25.3.
+
+### CI
+- Release workflow enforces that the git tag matches the `VERSION` file and points at `origin/master`.
 
 ## [v0.6.10] - 2026-11-12
 
