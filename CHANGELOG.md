@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Built with Go 1.27.5 (previously 1.27.4) to clear govulncheck stdlib findings.
+
 ## [v0.6.10] - 2026-11-12
 
 ### Added
